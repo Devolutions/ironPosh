@@ -29,6 +29,7 @@ wildcard_imports = { level = "allow" }
 
 #nursery exceptions
 missing_const_for_fn = { level = "allow" }
+empty_enums = { level = "allow" }  # typed_builder's derive generates empty marker enums
 # Allow for tests with conditional compilation
 too_many_lines = { level = "allow" }
 

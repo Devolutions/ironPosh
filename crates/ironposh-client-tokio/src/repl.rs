@@ -866,7 +866,7 @@ fn run_ui_thread(
 
                                     if input.is_empty() {
                                         if let Some(default_value) = field.default_value.clone() {
-                                            out.insert(field.name.clone(), default_value);
+                                            out.insert(field.name, default_value);
                                             break;
                                         }
                                         if field.is_mandatory {
@@ -874,7 +874,7 @@ fn run_ui_thread(
                                             continue;
                                         }
                                         out.insert(
-                                            field.name.clone(),
+                                            field.name,
                                             if is_secure {
                                                 ironposh_psrp::PsValue::Primitive(
                                                     ironposh_psrp::PsPrimitiveValue::SecureString(
@@ -908,7 +908,7 @@ fn run_ui_thread(
                                     } else {
                                         ironposh_psrp::PsValue::from(input)
                                     };
-                                    out.insert(field.name.clone(), ps_val);
+                                    out.insert(field.name, ps_val);
                                     break;
                                 }
                             }
