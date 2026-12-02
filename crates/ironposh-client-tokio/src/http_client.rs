@@ -380,8 +380,7 @@ impl ReqwestHttpClient {
         let content_type = headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.to_lowercase())
-            .unwrap_or_default();
+            .map_or_else(String::new, |(_, v)| v.to_lowercase());
 
         tracing::info!("Reading response body");
         let body = if content_type.contains("multipart/encrypted") {

@@ -249,8 +249,7 @@ pub fn validate_gateway_flags(args: &Args) -> anyhow::Result<()> {
     // (this keeps `--gateway http://localhost:7171` dev workflows working).
     let scheme = gateway
         .split_once("://")
-        .map(|(scheme, _)| scheme.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_else(String::new, |(scheme, _)| scheme.to_ascii_lowercase());
     let is_tls_scheme = scheme == "https" || scheme == "wss";
     if !is_tls_scheme && !gateway_url_is_loopback(gateway) {
         anyhow::bail!(
