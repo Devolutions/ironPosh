@@ -5,6 +5,7 @@ import xtermCss from "@xterm/xterm/css/xterm.css?inline";
 import {
   JsSessionEvent,
   WasmPowerShellClient,
+  WasmPowerShellStream,
   WasmWinRmConfig,
 } from "../../../crates/ironposh-web/pkg";
 import init_wasm, {
@@ -366,24 +367,26 @@ export class PowerShellTerminalElement extends HTMLElement {
       throw new Error("Not connected");
     }
 
-    let created = false;
-    let killRequested = false;
-    const stream = await this.client.execute_command(script);
+    const { stream, killSwitch } = await this.client.execute_command(script);
+    const kill = () => killSwitch.kill();
+    if (signal.aborted) kill();
+    signal.addEventListener("abort", kill, { once: true });
+
+    try {
+      await this.printEvents(stream);
+    } finally {
+      signal.removeEventListener("abort", kill);
+    }
+  }
+
+  private async printEvents(stream: WasmPowerShellStream): Promise<void> {
+    if (!this.terminal) return;
 
     while (true) {
-      if (signal.aborted && !killRequested && created) {
-        killRequested = true;
-        stream.kill();
-      }
-
       const event = await stream.next();
       if (!event) break;
 
-      if ("PipelineCreated" in event) {
-        created = true;
-        if (killRequested) void stream.kill();
-        continue;
-      }
+      if ("PipelineCreated" in event) continue;
       if ("PipelineOutput" in event) {
         this.terminal.writeln(event.PipelineOutput.data);
         continue;
@@ -459,9 +462,7 @@ export class PowerShellTerminalElement extends HTMLElement {
       // Important: customized prompts may use `Write-Host` and return an empty
       // string. In that case, the prompt has already been rendered via HostCalls,
       // and we should not print any extra local prompt.
-      const stream = await this.client.execute_command(
-        "prompt",
-      );
+      const { stream } = await this.client.execute_command("prompt");
 
       const parts: string[] = [];
       while (true) {

@@ -3,12 +3,12 @@ use crate::{
     hostcall::handle_host_calls,
     http_client::GatewayHttpViaWSClient,
     types::{JsRunCommandEvent, SecurityWarningCallback, WasmCommandCompletion, WasmWinRmConfig},
-    JsSessionEvent, WasmPowerShellStream,
+    JsSessionEvent, WasmKillSwitch, WasmPowerShellStream,
 };
 use futures::StreamExt;
 use ironposh_async::RemoteAsyncPowershellClient;
-use ironposh_client_core::{connector::WinRmConfig, powershell::PipelineHandle};
-use js_sys::{Array, Function, Promise};
+use ironposh_client_core::connector::WinRmConfig;
+use js_sys::{Array, Function, Object, Promise, Reflect};
 use std::convert::TryFrom;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -31,6 +31,51 @@ extern "C" {
 
     #[wasm_bindgen(typescript_type = "(event: JsRunCommandEvent) => void")]
     pub type RunCommandCallback;
+
+    #[wasm_bindgen(typescript_type = "WasmRunningCommand")]
+    pub type WasmRunningCommand;
+}
+
+#[wasm_bindgen(typescript_custom_section)]
+const RUNNING_COMMAND_TS: &'static str = r"
+/**
+ * A started command. Read its events from `stream`; stop it with `killSwitch`.
+ * They are two objects so `killSwitch.kill()` works while `stream.next()` is pending.
+ */
+export interface WasmRunningCommand {
+    stream: WasmPowerShellStream;
+    killSwitch: WasmKillSwitch;
+}
+";
+
+impl WasmPowerShellClient {
+    pub(crate) async fn start_command(
+        &mut self,
+        script: String,
+    ) -> Result<(WasmPowerShellStream, WasmKillSwitch), WasmError> {
+        debug!(script_length = script.len(), "executing PowerShell command");
+
+        let (pipeline, events) = self.client.start_script(script).await.map_err(|e| {
+            error!(?e, "failed to send PowerShell script");
+            e
+        })?;
+
+        let (kill_switch, kill_rx) = WasmKillSwitch::new();
+        let mut client = self.client.clone();
+        spawn_local(async move {
+            // Err means the kill switch was dropped without being used.
+            if kill_rx.await.is_err() {
+                return;
+            }
+
+            let _ = client.kill_pipeline(pipeline).await.inspect_err(|e| {
+                error!(?e, "failed to kill PowerShell pipeline");
+            });
+        });
+
+        debug!("PowerShell command stream created successfully");
+        Ok((WasmPowerShellStream::new(events), kill_switch))
+    }
 }
 
 #[wasm_bindgen]
@@ -226,32 +271,18 @@ impl WasmPowerShellClient {
     pub async fn execute_command(
         &mut self,
         script: String,
-    ) -> Result<WasmPowerShellStream, WasmError> {
-        debug!(script_length = script.len(), "executing PowerShell command");
+    ) -> Result<WasmRunningCommand, WasmError> {
+        let (stream, kill_switch) = self.start_command(script).await?;
 
-        let stream = self.client.send_script(script).await.map_err(|e| {
-            error!(?e, "failed to send PowerShell script");
-            e
-        })?;
-
-        let (kill_tx, kill_rx) = futures::channel::oneshot::channel::<PipelineHandle>();
-        let mut client_clone = self.client.clone();
-        spawn_local(async move {
-            let Ok(pipeline_handle) = kill_rx.await else {
-                return;
-            };
-
-            let _ = client_clone
-                .kill_pipeline(pipeline_handle)
-                .await
-                .inspect_err(|e| {
-                    error!(?e, "failed to kill PowerShell pipeline");
-                });
-        });
-
-        let stream = crate::stream::WasmPowerShellStream::new(stream, kill_tx);
-        debug!("PowerShell command stream created successfully");
-        Ok(stream)
+        let command = Object::new();
+        for (key, value) in [
+            ("stream", JsValue::from(stream)),
+            ("killSwitch", JsValue::from(kill_switch)),
+        ] {
+            Reflect::set(&command, &JsValue::from_str(key), &value)
+                .expect("setting a property on a fresh plain object cannot fail");
+        }
+        Ok(command.unchecked_into())
     }
 
     /// Execute a PowerShell script and emit structured pipeline events to the callback.

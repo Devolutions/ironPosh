@@ -110,7 +110,7 @@ impl WasmPowerShellRunner {
             .as_mut()
             .ok_or_else(|| WasmError::Generic("Runner is not connected".to_string()))?;
 
-        let mut stream = client.execute_command(command).await?;
+        let (mut stream, _kill_switch) = client.start_command(command).await?;
         let mut lines: Vec<String> = Vec::new();
 
         loop {
