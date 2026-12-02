@@ -530,11 +530,23 @@ impl<S: SessionBackend> SessionCore<S> {
             "buffering user operation (HTTP in flight)"
         );
         self.observe_user_op(&op);
-        if matches!(op, UserOperation::KillPipeline { .. }) {
-            self.queues.user_ops.push_front(op);
-        } else {
+        let UserOperation::KillPipeline { pipeline } = &op else {
             self.queues.user_ops.push_back(op);
-        }
+            return;
+        };
+
+        // A kill jumps the queue, but never ahead of the invoke that creates its
+        // own pipeline: the kill would find no pipeline and be dropped.
+        let pipeline_id = pipeline.id();
+        let after_own_invoke = self
+            .queues
+            .user_ops
+            .iter()
+            .position(|queued| {
+                matches!(queued, UserOperation::InvokeWithSpec { uuid, .. } if *uuid == pipeline_id)
+            })
+            .map_or(0, |invoke_index| invoke_index + 1);
+        self.queues.user_ops.insert(after_own_invoke, op);
     }
 
     /// Buffer a host-call response during HTTP in-flight.
@@ -1271,6 +1283,51 @@ mod tests {
         assert!(matches!(
             core.queues.user_ops.front(),
             Some(UserOperation::KillPipeline { .. })
+        ));
+    }
+
+    /// A kill switch exists before the pipeline does, so a kill can be buffered
+    /// together with its own invoke. It must run after that invoke.
+    #[test]
+    fn buffer_kill_pipeline_stays_behind_its_own_invoke() {
+        let mock = MockBackend::new();
+        let mut core = core_idle(mock);
+        let other = Uuid::new_v4();
+        let own = Uuid::new_v4();
+        let invoke = |uuid| UserOperation::InvokeWithSpec {
+            uuid,
+            spec: ironposh_client_core::pipeline::PipelineSpec {
+                commands: vec![ironposh_client_core::pipeline::PipelineCommand::new_script(
+                    "test".to_string(),
+                )],
+            },
+        };
+
+        core.buffer_user_op(invoke(other));
+        core.buffer_user_op(invoke(own));
+        core.buffer_user_op(invoke(Uuid::new_v4()));
+        core.buffer_user_op(UserOperation::KillPipeline {
+            pipeline: pipeline_handle(own),
+        });
+
+        let order: Vec<&str> = core
+            .queues
+            .user_ops
+            .iter()
+            .map(UserOperation::operation_type)
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "InvokeWithSpec",
+                "InvokeWithSpec",
+                "KillPipeline",
+                "InvokeWithSpec"
+            ]
+        );
+        assert!(matches!(
+            &core.queues.user_ops[1],
+            UserOperation::InvokeWithSpec { uuid, .. } if *uuid == own
         ));
     }
 
