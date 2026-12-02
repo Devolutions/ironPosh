@@ -118,9 +118,7 @@ pub struct WinRmConfig {
 
 impl WinRmConfig {
     pub fn wsman_to(&self, query: Option<&str>) -> String {
-        let query = query
-            .map(|q| format!("?{}", q.trim_start_matches('?')))
-            .unwrap_or_default();
+        let query = query.map_or_else(String::new, |q| format!("?{}", q.trim_start_matches('?')));
 
         match self.transport.scheme() {
             Scheme::Http => format!("http://{}:{}/wsman{}", self.server.0, self.server.1, query),
