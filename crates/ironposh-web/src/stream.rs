@@ -2,139 +2,114 @@ use std::{cell::Cell, convert::TryInto};
 
 use futures::{
     channel::{mpsc::Receiver, oneshot},
-    lock::Mutex,
     StreamExt,
 };
-use ironposh_client_core::{connector::active_session::UserEvent, powershell::PipelineHandle};
+use ironposh_client_core::connector::active_session::UserEvent;
 use tracing::{debug, error};
 use wasm_bindgen::prelude::*;
 
 use crate::{error::WasmError, WasmPowerShellEvent};
 
-/// Events of one running command, plus the way to stop it.
+/// The events of one running command.
 ///
-/// Every method takes `&self`. wasm-bindgen keeps the borrow of an async
-/// method alive until its promise settles, so with `&mut self` a `kill()`
-/// called while `next()` was still waiting threw "recursive use of an object"
-/// and a command that printed nothing could not be stopped.
+/// Reading is all it does. Stopping the command lives on [`WasmKillSwitch`],
+/// a separate object, because wasm-bindgen locks an object for as long as one
+/// of its async methods is pending: a `kill()` here would throw "recursive use
+/// of an object" whenever the caller is waiting in `next()`.
 #[wasm_bindgen]
 pub struct WasmPowerShellStream {
-    inner: Mutex<Receiver<UserEvent>>,
-    pipeline_handle: Cell<Option<PipelineHandle>>,
-    kill_sender: Cell<Option<oneshot::Sender<PipelineHandle>>>,
+    inner: Receiver<UserEvent>,
 }
 
 impl WasmPowerShellStream {
-    pub(crate) fn new(
-        receiver: Receiver<UserEvent>,
-        kill_sender: oneshot::Sender<PipelineHandle>,
-    ) -> Self {
+    pub(crate) fn new(receiver: Receiver<UserEvent>) -> Self {
         debug!("creating new PowerShell stream");
-        Self {
-            inner: Mutex::new(receiver),
-            pipeline_handle: Cell::new(None),
-            kill_sender: Cell::new(Some(kill_sender)),
-        }
+        Self { inner: receiver }
     }
 }
 
 #[wasm_bindgen]
 impl WasmPowerShellStream {
     #[wasm_bindgen]
-    pub async fn next(&self) -> Result<Option<WasmPowerShellEvent>, WasmError> {
+    pub async fn next(&mut self) -> Result<Option<WasmPowerShellEvent>, WasmError> {
         let _next_span =
             tracing::span!(tracing::Level::DEBUG, "WasmPowerShellStream::next").entered();
 
         debug!("waiting for next PowerShell event");
-        let event = self.inner.lock().await.next().await;
-
-        let result = if let Some(event) = &event {
-            debug!(?event, "received PowerShell event");
-            let wasm_powershell_event: WasmPowerShellEvent = event.try_into().map_err(|e| {
-                error!(?e, "failed to convert PowerShell event");
-                e
-            })?;
-            debug!(
-                event_type = ?wasm_powershell_event,
-                "converted PowerShell event successfully"
-            );
-
-            Ok(Some(wasm_powershell_event))
-        } else {
-            Ok(None)
+        let Some(event) = self.inner.next().await else {
+            return Ok(None);
         };
 
-        if let Some(UserEvent::PipelineCreated { pipeline }) = event {
-            self.pipeline_handle.set(Some(pipeline));
-        }
-
-        result
-    }
-
-    #[wasm_bindgen]
-    pub fn kill(&self) -> Result<(), WasmError> {
-        let _kill_span =
-            tracing::span!(tracing::Level::INFO, "WasmPowerShellStream::kill").entered();
-
-        let Some(pipeline_handle) = self.pipeline_handle.take() else {
-            debug!("no pipeline handle available, cannot send kill signal");
-            return Ok(());
-        };
-
-        let Some(kill_sender) = self.kill_sender.take() else {
-            debug!("kill signal already sent, ignoring");
-            return Ok(());
-        };
-
-        debug!("killing PowerShell pipeline");
-
-        kill_sender.send(pipeline_handle).map_err(|e| {
-            error!(?e, "failed to send kill signal");
-            WasmError::Generic("failed to send kill signal".into())
+        debug!(?event, "received PowerShell event");
+        let wasm_powershell_event: WasmPowerShellEvent = (&event).try_into().map_err(|e| {
+            error!(?e, "failed to convert PowerShell event");
+            e
         })?;
+        debug!(
+            event_type = ?wasm_powershell_event,
+            "converted PowerShell event successfully"
+        );
 
-        Ok(())
+        Ok(Some(wasm_powershell_event))
+    }
+}
+
+/// Stops one running command.
+///
+/// Safe to call at any time, including while the command's stream is waiting
+/// in `next()`. Only the first call counts: one stop request is all a command
+/// can use, so later calls do nothing.
+#[wasm_bindgen]
+pub struct WasmKillSwitch {
+    kill_tx: Cell<Option<oneshot::Sender<()>>>,
+}
+
+impl WasmKillSwitch {
+    pub(crate) fn new() -> (Self, oneshot::Receiver<()>) {
+        let (kill_tx, kill_rx) = oneshot::channel();
+        let kill_switch = Self {
+            kill_tx: Cell::new(Some(kill_tx)),
+        };
+        (kill_switch, kill_rx)
+    }
+}
+
+#[wasm_bindgen]
+impl WasmKillSwitch {
+    #[wasm_bindgen]
+    pub fn kill(&self) {
+        let Some(kill_tx) = self.kill_tx.take() else {
+            debug!("kill already requested, ignoring");
+            return;
+        };
+
+        // Sending fails only once the command's task is gone, and then there is
+        // nothing left to stop.
+        if kill_tx.send(()).is_err() {
+            debug!("kill requested after the command ended, ignoring");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::{channel::mpsc, FutureExt};
-    use uuid::Uuid;
 
-    /// Ctrl+C on a command that prints nothing: the consumer is parked in
-    /// `next()` and `kill()` must still go through.
     #[test]
-    fn kill_goes_through_while_next_is_waiting() {
-        let (mut event_tx, event_rx) = mpsc::channel(1);
-        let (kill_tx, mut kill_rx) = oneshot::channel();
-        let stream = WasmPowerShellStream::new(event_rx, kill_tx);
+    fn kill_switch_delivers_once_and_ignores_repeats() {
+        let (kill_switch, mut kill_rx) = WasmKillSwitch::new();
 
-        let pipeline_id = Uuid::new_v4();
-        event_tx
-            .try_send(UserEvent::PipelineCreated {
-                pipeline: PipelineHandle::new(pipeline_id),
-            })
-            .expect("channel has room for one event");
-        stream
-            .next()
-            .now_or_never()
-            .expect("PipelineCreated is already queued")
-            .expect("PipelineCreated converts");
+        kill_switch.kill();
+        kill_switch.kill();
 
-        let mut waiting = Box::pin(stream.next());
-        assert!(
-            (&mut waiting).now_or_never().is_none(),
-            "no event is queued, so next() must still be waiting"
-        );
+        assert_eq!(kill_rx.try_recv(), Ok(Some(())));
+    }
 
-        stream.kill().expect("kill must be accepted");
+    #[test]
+    fn kill_after_the_command_ended_is_ignored() {
+        let (kill_switch, kill_rx) = WasmKillSwitch::new();
 
-        let killed = kill_rx
-            .try_recv()
-            .expect("kill channel is still open")
-            .expect("kill must have been sent");
-        assert_eq!(killed.id(), pipeline_id);
+        drop(kill_rx);
+        kill_switch.kill();
     }
 }

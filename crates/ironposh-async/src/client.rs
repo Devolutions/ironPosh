@@ -102,18 +102,31 @@ impl RemoteAsyncPowershellClient {
     /// Execute a PowerShell command and return its output
     #[instrument(skip(self))]
     pub async fn send_script(&mut self, script: String) -> anyhow::Result<Receiver<UserEvent>> {
+        let (_pipeline, rx) = self.start_script(script).await?;
+        Ok(rx)
+    }
+
+    /// Like [`Self::send_script`], but also hands back the pipeline's handle
+    /// right away, so the caller can stop the command with
+    /// [`Self::kill_pipeline`] without reading its output first.
+    #[instrument(skip(self))]
+    pub async fn start_script(
+        &mut self,
+        script: String,
+    ) -> anyhow::Result<(PipelineHandle, Receiver<UserEvent>)> {
         // Build the command pipeline
         let commands = vec![
             PipelineCommand::new_script(script),
             PipelineCommand::new_output_stream(),
         ];
 
+        let uuid = uuid::Uuid::new_v4();
         let (tx, rx) = futures::channel::mpsc::channel(10);
 
         self.handle
             .pipeline_input_tx
             .send(connection::PipelineInput::Invoke {
-                uuid: uuid::Uuid::new_v4(),
+                uuid,
                 spec: PipelineSpec { commands },
                 response_tx: tx,
             })
@@ -126,7 +139,7 @@ impl RemoteAsyncPowershellClient {
             .await
             .context("Failed to flush pipeline input")?;
 
-        Ok(rx)
+        Ok((PipelineHandle::new(uuid), rx))
     }
 
     /// Execute a PowerShell script and return raw PSRP output objects (no Out-String formatting).

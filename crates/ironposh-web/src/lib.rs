@@ -21,7 +21,7 @@ pub mod ws_http_decoder;
 // Re-export the main types for JS/TS
 pub use client::WasmPowerShellClient;
 pub use runner::WasmPowerShellRunner;
-pub use stream::WasmPowerShellStream;
+pub use stream::{WasmKillSwitch, WasmPowerShellStream};
 pub use types::*;
 
 // When the `wee_alloc` feature is enabled, use `wee_alloc` as the global allocator.
