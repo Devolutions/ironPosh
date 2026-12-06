@@ -6,42 +6,43 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tracing::{debug, error, info, info_span, instrument};
+use ureq::{
+    http,
+    tls::{RootCerts, TlsConfig, TlsProvider},
+};
 
 /// Decide how to read the body based on Content-Type.
 fn determine_body_type_from_headers(
     headers: &[(String, String)],
-) -> fn(ureq::Response) -> Result<HttpBody, anyhow::Error> {
+) -> fn(&mut ureq::Body) -> Result<HttpBody, anyhow::Error> {
     let content_type = headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
         .map_or_else(String::new, |(_, v)| v.to_lowercase());
 
     if content_type.contains("multipart/encrypted") {
-        |response| {
+        |body| {
             debug!("reading encrypted response as binary data");
             let mut bytes = Vec::new();
-            response
-                .into_reader()
-                .read_to_end(&mut bytes)
-                .map_err(|e| {
-                    error!(error=%e, "failed to read binary response body");
-                    anyhow::Error::from(e)
-                })?;
+            body.as_reader().read_to_end(&mut bytes).map_err(|e| {
+                error!(error=%e, "failed to read binary response body");
+                anyhow::Error::from(e)
+            })?;
             Ok(HttpBody::Encrypted(bytes))
         }
     } else if content_type.contains("application/soap+xml") {
-        |response| {
+        |body| {
             debug!("reading XML response as text");
-            let text = response.into_string().map_err(|e| {
+            let text = body.read_to_string().map_err(|e| {
                 error!(error=%e, "failed to read XML response body");
                 anyhow::Error::from(e)
             })?;
             Ok(HttpBody::Xml(text))
         }
     } else {
-        |response| {
+        |body| {
             debug!("reading response as text");
-            let text = response.into_string().map_err(|e| {
+            let text = body.read_to_string().map_err(|e| {
                 error!(error=%e, "failed to read text response body");
                 anyhow::Error::from(e)
             })?;
@@ -85,14 +86,20 @@ impl UreqHttpClient {
             total_agents = map.len(),
             "creating new HTTP agent for connection"
         );
-        let tls_connector = std::sync::Arc::new(
-            native_tls::TlsConnector::new().expect("failed to create TLS connector"),
-        );
-        let agent = ureq::AgentBuilder::new()
-            .tls_connector(tls_connector)
-            .timeout_connect(self.connect_timeout)
-            .timeout_read(self.read_timeout)
-            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::NativeTls)
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
+            .timeout_connect(Some(self.connect_timeout))
+            .timeout_recv_response(Some(self.read_timeout))
+            .timeout_recv_body(Some(self.read_timeout))
+            // Non-2xx responses (e.g. 401 auth challenges) are regular responses here.
+            .http_status_as_error(false)
+            .build()
+            .into();
         map.insert(conn_id, agent.clone());
         info!(
             conn_id,
@@ -115,23 +122,26 @@ impl UreqHttpClient {
         info!(agent_pool_size, "sending request with pooled agent");
 
         // Build method
-        let mut ureq_req = match request.method {
-            ironposh_client_core::connector::http::Method::Post => agent.post(&request.url),
-            ironposh_client_core::connector::http::Method::Get => agent.get(&request.url),
-            ironposh_client_core::connector::http::Method::Put => agent.put(&request.url),
-            ironposh_client_core::connector::http::Method::Delete => agent.delete(&request.url),
+        let method = match request.method {
+            ironposh_client_core::connector::http::Method::Post => http::Method::POST,
+            ironposh_client_core::connector::http::Method::Get => http::Method::GET,
+            ironposh_client_core::connector::http::Method::Put => http::Method::PUT,
+            ironposh_client_core::connector::http::Method::Delete => http::Method::DELETE,
         };
+        let mut builder = http::Request::builder()
+            .method(method)
+            .uri(request.url.as_str());
 
         // Headers
         for (name, value) in &request.headers {
-            ureq_req = ureq_req.set(name, value);
+            builder = builder.header(name.as_str(), value.as_str());
         }
         // We want persistent connection behavior per conn_id
-        ureq_req = ureq_req.set("Connection", "Keep-Alive");
+        builder = builder.header("Connection", "Keep-Alive");
 
         // Cookies if present
         if let Some(cookie) = &request.cookie {
-            ureq_req = ureq_req.set("Cookie", cookie);
+            builder = builder.header("Cookie", cookie.as_str());
         }
 
         debug!(
@@ -144,37 +154,35 @@ impl UreqHttpClient {
         let resp_res = if let Some(body) = &request.body {
             debug!(body_length = body.len(), "sending with body");
             match body {
-                HttpBody::Encrypted(bytes) => ureq_req.send_bytes(bytes),
-                _ => ureq_req.send_string(body.as_str()?),
+                HttpBody::Encrypted(bytes) => agent.run(builder.body(bytes.as_slice())?),
+                _ => agent.run(builder.body(body.as_str()?)?),
             }
         } else {
             debug!("sending without body");
-            ureq_req.call()
+            agent.run(builder.body(())?)
         };
 
         // Read response
         let (status_code, headers, response_body) = match resp_res {
-            Ok(resp) => {
-                let status = resp.status();
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
                 let headers: Vec<(String, String)> = resp
-                    .headers_names()
+                    .headers()
                     .iter()
-                    .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
+                    .filter_map(|(n, v)| {
+                        v.to_str()
+                            .ok()
+                            .map(|v| (n.as_str().to_owned(), v.to_owned()))
+                    })
                     .collect();
 
                 let rdr = determine_body_type_from_headers(&headers);
-                let body = rdr(resp)?;
-                (status, headers, body)
-            }
-            Err(ureq::Error::Status(status, resp)) => {
-                debug!(status, "received status response");
-                let headers: Vec<(String, String)> = resp
-                    .headers_names()
-                    .iter()
-                    .filter_map(|n| resp.header(n).map(|v| (n.clone(), v.to_string())))
-                    .collect();
-                let rdr = determine_body_type_from_headers(&headers);
-                let body = rdr(resp).unwrap_or(HttpBody::Text(String::new()));
+                let body = if status < 400 {
+                    rdr(resp.body_mut())?
+                } else {
+                    debug!(status, "received status response");
+                    rdr(resp.body_mut()).unwrap_or(HttpBody::Text(String::new()))
+                };
                 (status, headers, body)
             }
             Err(e) => {

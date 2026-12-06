@@ -23,14 +23,13 @@ tracing = "0.1.41"
 url = "2.5.7"
 whoami = "1.6.1"
 serde = { version = "1.0.228", features = ["derive"] }
-sspi = { version = "0.23.1", features = ["ring"] }
+sspi = "0.23.1"
 
 [features]
 test-helpers = []
 
 [dev-dependencies]
 ironposh-test-support = { path = "../ironposh-test-support" }
-ureq = "2"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
