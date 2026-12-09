@@ -1,7 +1,8 @@
-use std::fmt::Debug;
+use std::fmt::{Debug, Display};
 
 use base64::Engine;
 use sspi::{NegotiateConfig, ntlm::NtlmConfig};
+use tracing::warn;
 
 use crate::{
     PwshCoreError,
@@ -209,10 +210,20 @@ impl SspiAuthSequence {
         })
     }
 
+    /// A failed KDC request goes to SSPI as an error instead of ending the
+    /// connection, so Negotiate can fall back to NTLM the way Windows does.
     pub fn resume(
         generator_holder: crate::connector::authenticator::GeneratorHolder<'_>,
-        kdc_response: Vec<u8>,
+        kdc_response: Result<Vec<u8>, impl Display>,
     ) -> Result<SecContextMaybeInit<'_>, PwshCoreError> {
+        let kdc_response = kdc_response.map_err(|e| {
+            let error = format!("{e:#}");
+            warn!(%error, "KDC request failed, handing the error to SSPI");
+            sspi::Error::new(
+                sspi::ErrorKind::NoAuthenticatingAuthority,
+                format!("KDC request failed: {error}"),
+            )
+        });
         SspiAuthenticator::resume(generator_holder, kdc_response)
     }
 
@@ -356,5 +367,69 @@ impl AuthSequence {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connector::{
+        Scheme, authenticator::SecContextInit, config::KerberosConfig, http::ServerAddress,
+    };
+    use crate::credentials::{ClientAuthIdentity, ClientUserName};
+
+    #[test]
+    fn negotiate_falls_back_to_ntlm_when_kdc_request_fails() {
+        let sspi_auth_config = SspiAuthConfig::Negotiate {
+            target: "server.example.com".to_owned(),
+            identity: ClientAuthIdentity::new(
+                ClientUserName::new_upn("user", "example.com").unwrap(),
+                "password".to_owned(),
+            ),
+            kerberos_config: Some(KerberosConfig {
+                kdc_url: Some("http://127.0.0.1:1/KdcProxy".parse().unwrap()),
+                client_computer_name: "client".to_owned(),
+            }),
+        };
+        let http_builder = HttpBuilder::new(
+            ServerAddress::parse("server.example.com").unwrap(),
+            5985,
+            Scheme::Http,
+        );
+        let mut sequence =
+            SspiAuthSequence::new(sspi_auth_config, true, http_builder, None).unwrap();
+
+        let init: SecContextInit = {
+            let mut holder = SecurityContextBuilderHolder::new();
+            let SecContextMaybeInit::RunGenerator {
+                generator_holder, ..
+            } = sequence.try_init_sec_context(None, &mut holder).unwrap()
+            else {
+                panic!("Negotiate with a KDC URL must ask for a KDC request first");
+            };
+
+            match SspiAuthSequence::resume(generator_holder, Err("connection refused")).unwrap() {
+                SecContextMaybeInit::Initialized(init) => init,
+                SecContextMaybeInit::RunGenerator { .. } => {
+                    panic!("NTLM fallback must not ask for another KDC request")
+                }
+            }
+        };
+
+        let SecCtxInited::Continue(request) = sequence
+            .process_initialized_sec_context(&init, None)
+            .unwrap()
+        else {
+            panic!("the first NTLM leg must send a token to the server");
+        };
+        let (_, authorization) = request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .unwrap();
+        let token = base64::engine::general_purpose::STANDARD
+            .decode(authorization.strip_prefix("Negotiate ").unwrap())
+            .unwrap();
+        assert!(token.windows(8).any(|window| window == b"NTLMSSP\0"));
     }
 }

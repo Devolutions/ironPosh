@@ -321,16 +321,16 @@ impl SspiAuthenticator {
     #[instrument(skip_all)]
     pub fn resume<'a>(
         generator_holder: GeneratorHolder<'a>,
-        kdc_response: Vec<u8>,
+        kdc_response: sspi::Result<Vec<u8>>,
     ) -> Result<SecContextMaybeInit<'a>, PwshCoreError> {
         let mut generator = generator_holder.generator;
 
         debug!(
-            kdc_response_length = kdc_response.len(),
+            kdc_response_length = kdc_response.as_ref().map_or(0, Vec::len),
             "resuming SSPI generator with KDC response"
         );
 
-        match generator.resume(Ok(kdc_response)) {
+        match generator.resume(kdc_response) {
             GeneratorState::Suspended(request) => Ok(SecContextMaybeInit::RunGenerator {
                 packet: request,
                 generator_holder: GeneratorHolder { generator },

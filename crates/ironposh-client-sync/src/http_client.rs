@@ -247,31 +247,31 @@ impl HttpClient for UreqHttpClient {
                 loop {
                     // 1) Initialize security context (may require KDC generator)
                     let (seq, mut holder) = auth_sequence.prepare();
-                    let init =
-                        match seq.try_init_sec_context(auth_response.as_ref(), &mut holder)? {
-                            SecContextMaybeInit::Initialized(sec) => sec,
-                            SecContextMaybeInit::RunGenerator {
-                                mut packet,
-                                mut generator_holder,
-                            } => {
-                                info!("running generator for KDC communication");
-                                loop {
-                                    let kdc_resp = send_packet(packet).context(
-                                        "failed to send packet to KDC during authentication",
-                                    )?;
-                                    match SspiAuthSequence::resume(generator_holder, kdc_resp)? {
-                                        SecContextMaybeInit::RunGenerator {
-                                            packet: p2,
-                                            generator_holder: g2,
-                                        } => {
-                                            packet = p2;
-                                            generator_holder = g2;
-                                        }
-                                        SecContextMaybeInit::Initialized(sec) => break sec,
+                    let init = match seq
+                        .try_init_sec_context(auth_response.as_ref(), &mut holder)?
+                    {
+                        SecContextMaybeInit::Initialized(sec) => sec,
+                        SecContextMaybeInit::RunGenerator {
+                            mut packet,
+                            mut generator_holder,
+                        } => {
+                            info!("running generator for KDC communication");
+                            loop {
+                                let kdc_resp = send_packet(packet)
+                                    .context("failed to send packet to KDC during authentication");
+                                match SspiAuthSequence::resume(generator_holder, kdc_resp)? {
+                                    SecContextMaybeInit::RunGenerator {
+                                        packet: p2,
+                                        generator_holder: g2,
+                                    } => {
+                                        packet = p2;
+                                        generator_holder = g2;
                                     }
+                                    SecContextMaybeInit::Initialized(sec) => break sec,
                                 }
                             }
-                        };
+                        }
+                    };
 
                     // Capture conn id before the sequence is consumed (the
                     // AlreadyComplete path below has no outgoing request).

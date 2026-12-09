@@ -466,9 +466,7 @@ impl HttpClient for ReqwestHttpClient {
                             loop {
                                 let kdc_resp = Self::send_kdc_network_request(packet, &self.tls)
                                     .await
-                                    .context(
-                                        "failed to send packet to KDC during authentication",
-                                    )?;
+                                    .context("failed to send packet to KDC during authentication");
                                 match SspiAuthSequence::resume(generator_holder, kdc_resp)? {
                                     SecContextMaybeInit::Initialized(sec) => break sec,
                                     SecContextMaybeInit::RunGenerator {
