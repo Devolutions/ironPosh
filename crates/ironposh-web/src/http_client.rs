@@ -86,7 +86,7 @@ impl HttpClient for GatewayHttpViaWSClient {
                             } => {
                                 debug!("running generator for KDC communication (wasm)");
                                 loop {
-                                    let kdc_resp = Self::send_kdc_network_request(&packet).await?;
+                                    let kdc_resp = Self::send_kdc_network_request(&packet).await;
                                     match SspiAuthSequence::resume(generator_holder, kdc_resp)? {
                                         SecContextMaybeInit::Initialized(sec) => break sec,
                                         SecContextMaybeInit::RunGenerator {

@@ -178,7 +178,7 @@ impl HttpClient for GatewayHttpViaWsClient {
                                     &TlsOptions::default(),
                                 )
                                 .await
-                                .context("failed to send KDC request during Gateway auth")?;
+                                .context("failed to send KDC request during Gateway auth");
 
                                 match SspiAuthSequence::resume(generator_holder, kdc_response)? {
                                     SecContextMaybeInit::Initialized(sec) => break sec,
