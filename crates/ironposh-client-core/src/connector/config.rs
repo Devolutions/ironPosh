@@ -11,11 +11,11 @@ pub struct KerberosConfig {
 
 impl From<KerberosConfig> for sspi::KerberosConfig {
     fn from(val: KerberosConfig) -> Self {
-        Self {
+        Self::new(
             // `KdcUrl(None)` keeps the previous behaviour: discover the KDC via DNS SRV.
-            kdc_resolution: sspi::KdcResolution::KdcUrl(val.kdc_url),
-            client_computer_name: val.client_computer_name,
-        }
+            sspi::KdcResolution::KdcUrl(val.kdc_url),
+            val.client_computer_name,
+        )
     }
 }
 
